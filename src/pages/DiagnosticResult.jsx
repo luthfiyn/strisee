@@ -4,7 +4,6 @@ import { ArrowLeft, Circle, Save, Scan, Loader2, Icon, ImagePlus } from 'lucide-
 import { strawberry } from '@lucide/lab';
 import { supabase } from '../supabaseClient';
 
-// 1. IMPORT GAMBAR DARI FOLDER ASSETS LOKAL
 import imgAngularLeafspot from '../assets/angular_leafspot.jpg';
 import imgAnthracnose from '../assets/anthracnose_fruit_rot.jpg';
 import imgBlossomBlight from '../assets/blossom_blight.jpg';
@@ -24,7 +23,6 @@ export const DISEASE_IMAGES = {
   default: 'https://cs-assets.bayer.com/is/image/bayer/TP-2024012705'
 };
 
-// Pastikan berkas FP16 sudah ditempatkan di /public/yolov12-strise-fp16.tflite
 const MODEL_PATHS = {
   fp32: '/yolov12-strise.tflite',
   fp16: '/yolov12-strise-fp16.tflite'
@@ -34,7 +32,6 @@ const globalModelCache = { fp32: null, fp16: null };
 const initializingMap = { fp32: false, fp16: false };
 const warmupDoneMap = { fp32: false, fp16: false };
 
-// helper bounding box
 function calculateIoU(box1, box2) {
   const x1 = Math.max(box1.xmin, box2.xmin);
   const y1 = Math.max(box1.ymin, box2.ymin);
@@ -55,9 +52,14 @@ function detectDeviceType() {
 function classifyDeliverySource(entry) {
   if (!entry) return 'not_recorded';
   const viaSW = typeof entry.workerStart === 'number' && entry.workerStart > 0;
-  if (viaSW && entry.transferSize === 0) return 'service_worker_cache';
+  const is304 =
+    entry.responseStatus === 304 ||
+    (entry.transferSize > 0 && entry.transferSize < 5000 && entry.decodedBodySize > 100000);
+
+  if (viaSW && (entry.transferSize === 0 || is304)) return 'service_worker_cache';
   if (viaSW && entry.transferSize > 0) return 'service_worker_network';
   if (entry.transferSize === 0 && entry.decodedBodySize > 0) return 'http_cache';
+  if (is304) return 'http_cache_304';
   if (entry.transferSize > 0) return 'network';
   return 'cross_origin_or_cache';
 }
@@ -66,7 +68,6 @@ export default function DiagnosticResult() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  // Parameter URL benchmark: ?precision=fp32|fp16&bench=1
   const precision = searchParams.get('precision') === 'fp16' ? 'fp16' : 'fp32';
   const isBenchMode = searchParams.get('bench') === '1';
   const modelPath = MODEL_PATHS[precision];
@@ -86,14 +87,12 @@ export default function DiagnosticResult() {
   const [multipleDetections, setMultipleDetections] = useState([]);
   const [openAccordionId, setOpenAccordionId] = useState(null);
 
-  // State khusus mode benchmark (?bench=1)
   const [benchLogs, setBenchLogs] = useState([]);
   const [lastLoadMetric, setLastLoadMetric] = useState(null);
   const [skipDbWrite, setSkipDbWrite] = useState(true);
   const [isBatchRunning, setIsBatchRunning] = useState(false);
   const [batchProgress, setBatchProgress] = useState('');
 
-  // 1) Kamera hanya aktif pada mode normal saat berada di tampilan pemindai
   useEffect(() => {
     if (isBenchMode || result) return;
 
@@ -121,7 +120,6 @@ export default function DiagnosticResult() {
     };
   }, [isBenchMode, result]);
 
-  // 2) Inisialisasi model TFLite (Cold Start vs Warm Cache vs In-Memory Reuse)
   useEffect(() => {
     let cancelled = false;
 
@@ -163,7 +161,6 @@ export default function DiagnosticResult() {
       try {
         if (!window.tflite) throw new Error('Mesin TFLite belum selesai diunduh.');
 
-        // Snapshot jumlah Resource Timing sebelum pemanggilan loadTFLiteModel
         const prevResCount = performance.getEntriesByType('resource').length;
         const tLoadStart = performance.now();
 
@@ -173,7 +170,6 @@ export default function DiagnosticResult() {
         const tLoadEnd = performance.now();
         const totalLoadMs = tLoadEnd - tLoadStart;
 
-        // Ambil hanya resource yang benar-benar dipicu oleh loadTFLiteModel() ini
         const newEntries = performance.getEntriesByType('resource').slice(prevResCount);
 
         const modelEntry = newEntries.find((e) => e.name.includes(modelPath));
@@ -188,7 +184,6 @@ export default function DiagnosticResult() {
         const modelTransferBytes = modelEntry ? modelEntry.transferSize : null;
         const modelDecodedBytes = modelEntry ? modelEntry.decodedBodySize : null;
 
-        // Rentang paralel (wall-clock span) untuk aset WASM agar tidak double-count
         let wasmFetchSpanMs = 0;
         let wasmTransferBytes = 0;
         if (wasmEntries.length > 0) {
@@ -198,7 +193,6 @@ export default function DiagnosticResult() {
           wasmTransferBytes = wasmEntries.reduce((sum, e) => sum + (e.transferSize || 0), 0);
         }
 
-        // Waktu inisialisasi murni setelah seluruh unduhan resource selesai
         const relevantEntries = [modelEntry, ...wasmEntries].filter(Boolean);
         const maxResponseEnd =
           relevantEntries.length > 0
@@ -247,7 +241,6 @@ export default function DiagnosticResult() {
     };
   }, [precision, modelPath]);
 
-  // main logic & bounding box + dekomposisi latensi tervalidasi
   const processDetection = async (sourceElement, isVideo, explicitRunId = null) => {
     if (!model) return null;
     setIsScanning(true);
@@ -261,7 +254,6 @@ export default function DiagnosticResult() {
       const tf = window.tf;
       const tfBackend = typeof tf?.getBackend === 'function' ? tf.getBackend() : 'unknown';
 
-      // Stage 1: Preprocessing Tensor
       const tPreStart = performance.now();
       const tensor = tf.browser
         .fromPixels(sourceElement)
@@ -270,12 +262,10 @@ export default function DiagnosticResult() {
         .div(255.0);
       const tPreEnd = performance.now();
 
-      // Stage 2: Inferensi TFLite WASM
       const tInfStart = performance.now();
       const prediction = await model.predict(tensor);
       const tInfEnd = performance.now();
 
-      // Stage 3: Readback Tensor ke Array JS & Pembersihan Memori
       const tReadStart = performance.now();
       const outputData = prediction.dataSync();
       const shape = prediction.shape;
@@ -283,7 +273,6 @@ export default function DiagnosticResult() {
       if (prediction) tf.dispose(prediction);
       const tReadEnd = performance.now();
 
-      // Stage 4: Dekode Anchor + Filter Confidence (>0.30) + NMS (IoU<0.45)
       const tPostStart = performance.now();
       let boxes = [];
       const numAnchors = shape[1] === 11 ? shape[2] : shape[1];
@@ -341,7 +330,6 @@ export default function DiagnosticResult() {
       if (maxCoord <= 1.5) isNormalized = true;
       const tPostEnd = performance.now();
 
-      // Stage 5: Inisialisasi Canvas & Gambar Citra Dasar
       const tCanvasInitStart = performance.now();
       const canvas = document.createElement('canvas');
       const maxDim = 1080;
@@ -359,7 +347,6 @@ export default function DiagnosticResult() {
       ctx.drawImage(sourceElement, 0, 0, cWidth, cHeight);
       const tCanvasInitEnd = performance.now();
 
-      // Stage 6: Kueri Katalog Penyakit Supabase (Critical Path)
       const tCatalogStart = performance.now();
       const uniqueClassIds = [...new Set(finalBoxes.map((b) => b.classId))];
       const { data: catalogs } = await supabase
@@ -370,7 +357,6 @@ export default function DiagnosticResult() {
       if (catalogs) catalogs.forEach((cat) => (catalogMap[cat.id] = cat));
       const tCatalogEnd = performance.now();
 
-      // Stage 7: Gambar Bounding Box & Kompresi Base64 JPEG
       const tDrawEncodeStart = performance.now();
       const uiColors = ['#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#14b8a6'];
 
@@ -426,7 +412,6 @@ export default function DiagnosticResult() {
       const capturedBase64 = canvas.toDataURL('image/jpeg', 0.85);
       const tDrawEncodeEnd = performance.now();
 
-      // Stage 8: React State Commit + Browser Paint (Double rAF)
       setCapturedImage(capturedBase64);
       setMultipleDetections(enrichedBoxes);
 
@@ -444,7 +429,6 @@ export default function DiagnosticResult() {
       );
       const tPainted = performance.now();
 
-      // Stage 9: Persistensi Database di Latar Belakang
       const tPersistStart = performance.now();
       const shouldWriteDb = !isBenchMode || !skipDbWrite;
       if (shouldWriteDb) {
@@ -556,7 +540,6 @@ export default function DiagnosticResult() {
     };
   };
 
-  // Batch runner terkontrol: memastikan 1 warm-up lalu 30 steady-state dengan jalur DOM identik
   const runBatch30 = async () => {
     if (!lastImageRef.current || !model) {
       alert('Unggah 1 gambar uji dari galeri terlebih dahulu sebelum menjalankan 30x benchmark.');
@@ -564,7 +547,6 @@ export default function DiagnosticResult() {
     }
     setIsBatchRunning(true);
     try {
-      // Pastikan sudah ada 1 warm-up sebelum masuk 30 iterasi steady-state
       if (!warmupDoneMap[precision]) {
         setBatchProgress(`Warm-up (${precision.toUpperCase()})...`);
         setResult(null);
@@ -576,7 +558,6 @@ export default function DiagnosticResult() {
 
       for (let i = 1; i <= 30; i++) {
         setBatchProgress(`Steady-state ${i}/30 (${precision.toUpperCase()})...`);
-        // Reset state ke tampilan awal agar setiap iterasi menempuh siklus mount DOM yang sama
         setResult(null);
         setCapturedImage(null);
         setMultipleDetections([]);
@@ -624,11 +605,26 @@ export default function DiagnosticResult() {
     setSearchParams(next);
   };
 
+  const resetCacheForColdStart = async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      window.location.reload();
+    } catch (e) {
+      alert('Gagal hapus cache: ' + e.message);
+    }
+  };
+
   const toggleAccordion = (id) => {
     setOpenAccordionId(openAccordionId === id ? null : id);
   };
 
-  // Overlay khusus ?bench=1
   const renderBenchOverlay = () => {
     if (!isBenchMode) return null;
     const steadyCount = benchLogs.filter(
@@ -694,6 +690,13 @@ export default function DiagnosticResult() {
             CSV ({steadyCount})
           </button>
         </div>
+        <button
+          onClick={resetCacheForColdStart}
+          disabled={isBatchRunning}
+          className="w-full bg-amber-600 hover:bg-amber-500 disabled:opacity-40 py-1.5 rounded-lg font-bold"
+        >
+          Reset Cache & SW (Cold Start)
+        </button>
         {batchProgress && <div className="text-[11px] text-amber-300 font-medium">{batchProgress}</div>}
       </div>
     );
