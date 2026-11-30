@@ -113,12 +113,12 @@ export default function DiagnosticResult() {
   const [isBatchRunning, setIsBatchRunning] = useState(false);
   const [batchProgress, setBatchProgress] = useState('');
 
-  // Metadata eksperimen baru
+  // Metadata eksperimen tersinkronisasi dengan URL
   const [runOrder, setRunOrder] = useState(() => searchParams.get('run_order') || 'fp32_first');
   const [idleIntervalSec, setIdleIntervalSec] = useState(() => searchParams.get('idle') || '0.15');
   const [batteryTempC, setBatteryTempC] = useState(() => searchParams.get('temp') || '');
 
-  // Ref sinkron agar loop async runBatch30 selalu membaca nilai terbaru
+  // Ref sinkron agar loop async dan initAI selalu membaca nilai terbaru
   const runOrderRef = useRef(runOrder);
   const idleIntervalRef = useRef(idleIntervalSec);
   const batteryTempRef = useRef(batteryTempC);
@@ -688,6 +688,18 @@ export default function DiagnosticResult() {
     setSearchParams(next);
   };
 
+  const updateBenchParam = (key, value, setter, refObj) => {
+    setter(value);
+    if (refObj) refObj.current = value;
+    const next = new URLSearchParams(searchParams);
+    if (String(value).trim() === '') {
+      next.delete(key);
+    } else {
+      next.set(key, value);
+    }
+    setSearchParams(next, { replace: true });
+  };
+
   const resetCacheForColdStart = async () => {
     try {
       if ('caches' in window) {
@@ -715,7 +727,7 @@ export default function DiagnosticResult() {
     ).length;
 
     return (
-      <div className="fixed top-20 right-3 z-[999] bg-slate-900/95 text-white p-3 rounded-2xl shadow-2xl border border-slate-700 w-76 text-xs space-y-2">
+      <div className="fixed top-20 right-3 z-[999] bg-slate-900/95 text-white p-3 rounded-2xl shadow-2xl border border-slate-700 w-[300px] text-xs space-y-2">
         <div className="flex items-center justify-between font-bold">
           <span>BENCH ({detectDeviceType().toUpperCase()} · {precision.toUpperCase()})</span>
           <div className="flex gap-1">
@@ -744,14 +756,16 @@ export default function DiagnosticResult() {
         <div className="grid grid-cols-3 gap-1.5 text-[10px]">
           <label className="flex flex-col gap-0.5">
             <span className="text-slate-400">Order</span>
-            <input
-              type="text"
+            <select
               value={runOrder}
               disabled={isBatchRunning}
-              onChange={(e) => setRunOrder(e.target.value)}
-              className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-white text-[11px]"
-              placeholder="fp32_first"
-            />
+              onChange={(e) => updateBenchParam('run_order', e.target.value, setRunOrder, runOrderRef)}
+              className="bg-slate-800 border border-slate-700 rounded px-1 py-1 text-white text-[11px]"
+            >
+              <option value="fp32_first">fp32_first</option>
+              <option value="fp16_first">fp16_first</option>
+              <option value="abab">abab</option>
+            </select>
           </label>
           <label className="flex flex-col gap-0.5">
             <span className="text-slate-400">Idle (s)</span>
@@ -760,7 +774,7 @@ export default function DiagnosticResult() {
               step="0.5"
               min="0.15"
               value={idleIntervalSec}
-              onChange={(e) => setIdleIntervalSec(e.target.value)}
+              onChange={(e) => updateBenchParam('idle', e.target.value, setIdleIntervalSec, idleIntervalRef)}
               className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-white text-[11px]"
               placeholder="0.15"
             />
@@ -771,7 +785,7 @@ export default function DiagnosticResult() {
               type="number"
               step="0.1"
               value={batteryTempC}
-              onChange={(e) => setBatteryTempC(e.target.value)}
+              onChange={(e) => updateBenchParam('temp', e.target.value, setBatteryTempC, batteryTempRef)}
               className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-white text-[11px]"
               placeholder="34.5"
             />
