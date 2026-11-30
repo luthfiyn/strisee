@@ -1,3 +1,4 @@
+/* global __BUILD_ID__ */
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Circle, Save, Scan, Loader2, Icon, ImagePlus } from 'lucide-react';
@@ -28,6 +29,12 @@ const MODEL_PATHS = {
   fp16: '/yolov12-strise-fp16.tflite'
 };
 
+const WASM_SELF_HOST_PATH = '/tflite-wasm/';
+
+const BUILD_ID =
+  import.meta.env.VITE_BUILD_ID ||
+  (typeof __BUILD_ID__ !== 'undefined' ? __BUILD_ID__ : 'dev-local');
+
 const globalModelCache = { fp32: null, fp16: null };
 const initializingMap = { fp32: false, fp16: false };
 const warmupDoneMap = { fp32: false, fp16: false };
@@ -47,6 +54,11 @@ const round2 = (v) => (typeof v === 'number' && !Number.isNaN(v) ? Number(v.toFi
 
 function detectDeviceType() {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+}
+
+function toImageId(filename) {
+  if (!filename) return 'camera_frame';
+  return filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
 }
 
 function classifyDeliverySource(entry) {
@@ -76,7 +88,14 @@ export default function DiagnosticResult() {
   const fileInputRef = useRef(null);
   const lastImageRef = useRef(null);
   const lastImageNameRef = useRef('camera_frame');
+  const lastImageIdRef = useRef('camera_frame');
   const inferRunCounterRef = useRef(0);
+  const lastInferEndRef = useRef(null);
+
+  const sessionIdRef = useRef(
+    searchParams.get('session_id') ||
+      `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  );
 
   const [model, setModel] = useState(globalModelCache[precision]);
   const [result, setResult] = useState(null);
@@ -87,11 +106,41 @@ export default function DiagnosticResult() {
   const [multipleDetections, setMultipleDetections] = useState([]);
   const [openAccordionId, setOpenAccordionId] = useState(null);
 
+  // State khusus mode benchmark (?bench=1)
   const [benchLogs, setBenchLogs] = useState([]);
   const [lastLoadMetric, setLastLoadMetric] = useState(null);
   const [skipDbWrite, setSkipDbWrite] = useState(true);
   const [isBatchRunning, setIsBatchRunning] = useState(false);
   const [batchProgress, setBatchProgress] = useState('');
+
+  // Metadata eksperimen baru
+  const [runOrder, setRunOrder] = useState(() => searchParams.get('run_order') || 'fp32_first');
+  const [idleIntervalSec, setIdleIntervalSec] = useState(() => searchParams.get('idle') || '0.15');
+  const [batteryTempC, setBatteryTempC] = useState(() => searchParams.get('temp') || '');
+
+  // Ref sinkron agar loop async runBatch30 selalu membaca nilai terbaru
+  const runOrderRef = useRef(runOrder);
+  const idleIntervalRef = useRef(idleIntervalSec);
+  const batteryTempRef = useRef(batteryTempC);
+
+  useEffect(() => {
+    runOrderRef.current = runOrder;
+  }, [runOrder]);
+
+  useEffect(() => {
+    idleIntervalRef.current = idleIntervalSec;
+  }, [idleIntervalSec]);
+
+  useEffect(() => {
+    batteryTempRef.current = batteryTempC;
+  }, [batteryTempC]);
+
+  const getTempValue = () => {
+    const raw = String(batteryTempRef.current ?? '').trim();
+    if (raw === '') return '';
+    const parsed = Number(raw);
+    return Number.isNaN(parsed) ? '' : parsed;
+  };
 
   useEffect(() => {
     if (isBenchMode || result) return;
@@ -132,11 +181,16 @@ export default function DiagnosticResult() {
         setModel(globalModelCache[precision]);
         const reuseMetric = {
           record_type: 'memory_reuse',
+          build_id: BUILD_ID,
+          session_id: sessionIdRef.current,
+          run_order: runOrderRef.current,
           run_id: 0,
           timestamp: new Date().toISOString(),
           device_type: deviceType,
           cpu_cores: cpuCores,
           device_ram_gb: deviceRamGb,
+          battery_temp_c: getTempValue(),
+          idle_interval_s: '',
           precision,
           model_file: modelPath,
           delivery_source: 'in_memory',
@@ -147,7 +201,8 @@ export default function DiagnosticResult() {
           wasm_transfer_bytes: 0,
           wasm_resource_count: 0,
           post_fetch_init_ms: 0,
-          total_load_ms: 0
+          total_load_ms: 0,
+          image_id: ''
         };
         setLastLoadMetric(reuseMetric);
         console.log('[STRISE_BENCH][LOAD]', reuseMetric);
@@ -164,7 +219,8 @@ export default function DiagnosticResult() {
         const prevResCount = performance.getEntriesByType('resource').length;
         const tLoadStart = performance.now();
 
-        window.tflite.setWasmPath('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-tflite/dist/');
+        // Gunakan aset .wasm self-hosted (di-precache oleh Service Worker)
+        window.tflite.setWasmPath(WASM_SELF_HOST_PATH);
         const loadedModel = await window.tflite.loadTFLiteModel(modelPath);
 
         const tLoadEnd = performance.now();
@@ -175,7 +231,8 @@ export default function DiagnosticResult() {
         const modelEntry = newEntries.find((e) => e.name.includes(modelPath));
         const wasmEntries = newEntries.filter(
           (e) =>
-            e.name.includes('cdn.jsdelivr.net') ||
+            e.name.includes(WASM_SELF_HOST_PATH) ||
+            e.name.includes('tflite_web_api') ||
             e.name.includes('tfjs-tflite') ||
             e.name.endsWith('.wasm')
         );
@@ -202,11 +259,16 @@ export default function DiagnosticResult() {
 
         const loadMetric = {
           record_type: 'model_load',
+          build_id: BUILD_ID,
+          session_id: sessionIdRef.current,
+          run_order: runOrderRef.current,
           run_id: 0,
           timestamp: new Date().toISOString(),
           device_type: deviceType,
           cpu_cores: cpuCores,
           device_ram_gb: deviceRamGb,
+          battery_temp_c: getTempValue(),
+          idle_interval_s: '',
           precision,
           model_file: modelPath,
           delivery_source: classifyDeliverySource(modelEntry),
@@ -217,7 +279,8 @@ export default function DiagnosticResult() {
           wasm_transfer_bytes: wasmTransferBytes,
           wasm_resource_count: wasmEntries.length,
           post_fetch_init_ms: round2(postFetchInitMs),
-          total_load_ms: round2(totalLoadMs)
+          total_load_ms: round2(totalLoadMs),
+          image_id: ''
         };
 
         globalModelCache[precision] = loadedModel;
@@ -247,6 +310,9 @@ export default function DiagnosticResult() {
     setErrorMsg('');
 
     const tStart = performance.now();
+    const actualIdleIntervalSec =
+      lastInferEndRef.current !== null ? round2((tStart - lastInferEndRef.current) / 1000) : 0;
+
     await new Promise((r) => setTimeout(r, 50));
     const tAfterYield = performance.now();
 
@@ -475,14 +541,20 @@ export default function DiagnosticResult() {
 
       const metric = {
         record_type: 'inference',
+        build_id: BUILD_ID,
+        session_id: sessionIdRef.current,
+        run_order: runOrderRef.current,
         run_id: runId,
         timestamp: new Date().toISOString(),
         device_type: detectDeviceType(),
         cpu_cores: navigator.hardwareConcurrency || '',
         device_ram_gb: navigator.deviceMemory || '',
+        battery_temp_c: getTempValue(),
+        idle_interval_s: actualIdleIntervalSec,
         precision,
         model_file: modelPath,
         tf_backend: tfBackend,
+        image_id: isVideo ? 'camera_frame' : lastImageIdRef.current,
         image_name: isVideo ? 'camera_frame' : lastImageNameRef.current,
         image_width: isVideo ? sourceElement.videoWidth : sourceElement.naturalWidth,
         image_height: isVideo ? sourceElement.videoHeight : sourceElement.naturalHeight,
@@ -507,6 +579,7 @@ export default function DiagnosticResult() {
 
       setBenchLogs((prev) => [...prev, metric]);
       console.log('[STRISE_BENCH][INFER]', metric);
+      lastInferEndRef.current = performance.now();
       return metric;
     } catch (err) {
       setErrorMsg(err.message);
@@ -519,6 +592,7 @@ export default function DiagnosticResult() {
   const handleCameraScan = () => {
     if (videoRef.current) {
       lastImageNameRef.current = 'camera_frame';
+      lastImageIdRef.current = 'camera_frame';
       processDetection(videoRef.current, true);
     }
   };
@@ -536,6 +610,7 @@ export default function DiagnosticResult() {
     img.onload = () => {
       lastImageRef.current = img;
       lastImageNameRef.current = file.name;
+      lastImageIdRef.current = searchParams.get('image_id') || toImageId(file.name);
       processDetection(img, false);
     };
   };
@@ -557,6 +632,14 @@ export default function DiagnosticResult() {
       }
 
       for (let i = 1; i <= 30; i++) {
+        const targetIdleSec = Math.max(0.15, Number(idleIntervalRef.current) || 0.15);
+        const preResetWaitMs = Math.max(0, Math.round(targetIdleSec * 1000) - 150);
+
+        if (preResetWaitMs > 0) {
+          setBatchProgress(`Idle ${targetIdleSec}s sebelum run ${i}/30...`);
+          await new Promise((r) => setTimeout(r, preResetWaitMs));
+        }
+
         setBatchProgress(`Steady-state ${i}/30 (${precision.toUpperCase()})...`);
         setResult(null);
         setCapturedImage(null);
@@ -565,7 +648,6 @@ export default function DiagnosticResult() {
         await new Promise((r) => setTimeout(r, 150));
 
         await processDetection(lastImageRef.current, false, i);
-        await new Promise((r) => setTimeout(r, 150));
       }
       setBatchProgress('Selesai 30/30 steady-state');
     } finally {
@@ -575,12 +657,13 @@ export default function DiagnosticResult() {
 
   const exportBenchCSV = () => {
     const headers = [
-      'record_type', 'run_id', 'timestamp', 'device_type', 'cpu_cores', 'device_ram_gb',
+      'record_type', 'build_id', 'session_id', 'run_order', 'run_id', 'timestamp',
+      'device_type', 'cpu_cores', 'device_ram_gb', 'battery_temp_c', 'idle_interval_s',
       'precision', 'model_file', 'delivery_source',
       'model_fetch_ms', 'model_transfer_bytes', 'model_decoded_bytes',
       'wasm_fetch_span_ms', 'wasm_transfer_bytes', 'wasm_resource_count',
       'post_fetch_init_ms', 'total_load_ms',
-      'tf_backend', 'image_name', 'image_width', 'image_height', 'is_warmup',
+      'tf_backend', 'image_id', 'image_name', 'image_width', 'image_height', 'is_warmup',
       'ui_yield_ms', 'preprocess_ms', 'inference_ms', 'readback_ms',
       'postprocess_ms', 'canvas_init_ms', 'catalog_fetch_ms', 'bbox_encode_ms',
       'ui_paint_ms', 'time_to_visual_result_ms', 'db_written', 'db_persist_ms',
@@ -594,7 +677,7 @@ export default function DiagnosticResult() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `strise_${detectDeviceType()}_${precision}_${Date.now()}.csv`;
+    a.download = `strise_${detectDeviceType()}_${precision}_${sessionIdRef.current}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -632,7 +715,7 @@ export default function DiagnosticResult() {
     ).length;
 
     return (
-      <div className="fixed top-20 right-3 z-[999] bg-slate-900/95 text-white p-3 rounded-2xl shadow-2xl border border-slate-700 w-72 text-xs space-y-2">
+      <div className="fixed top-20 right-3 z-[999] bg-slate-900/95 text-white p-3 rounded-2xl shadow-2xl border border-slate-700 w-76 text-xs space-y-2">
         <div className="flex items-center justify-between font-bold">
           <span>BENCH ({detectDeviceType().toUpperCase()} · {precision.toUpperCase()})</span>
           <div className="flex gap-1">
@@ -652,6 +735,49 @@ export default function DiagnosticResult() {
             </button>
           </div>
         </div>
+
+        <div className="text-[10px] text-slate-400 flex justify-between">
+          <span>Build: <b className="text-slate-200">{BUILD_ID}</b></span>
+          <span className="truncate max-w-[140px]">Sess: {sessionIdRef.current}</span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+          <label className="flex flex-col gap-0.5">
+            <span className="text-slate-400">Order</span>
+            <input
+              type="text"
+              value={runOrder}
+              disabled={isBatchRunning}
+              onChange={(e) => setRunOrder(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-white text-[11px]"
+              placeholder="fp32_first"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5">
+            <span className="text-slate-400">Idle (s)</span>
+            <input
+              type="number"
+              step="0.5"
+              min="0.15"
+              value={idleIntervalSec}
+              onChange={(e) => setIdleIntervalSec(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-white text-[11px]"
+              placeholder="0.15"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5">
+            <span className="text-slate-400">Temp (°C)</span>
+            <input
+              type="number"
+              step="0.1"
+              value={batteryTempC}
+              onChange={(e) => setBatteryTempC(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-white text-[11px]"
+              placeholder="34.5"
+            />
+          </label>
+        </div>
+
         {lastLoadMetric && (
           <div className="text-[11px] text-slate-300 leading-snug space-y-0.5">
             <div>
@@ -661,7 +787,7 @@ export default function DiagnosticResult() {
               Model Fetch: {lastLoadMetric.model_fetch_ms} ms ({lastLoadMetric.model_transfer_bytes} B)
             </div>
             <div>
-              WASM Fetch: {lastLoadMetric.wasm_fetch_span_ms} ms | Init: {lastLoadMetric.post_fetch_init_ms} ms
+              WASM Fetch: {lastLoadMetric.wasm_fetch_span_ms} ms ({lastLoadMetric.wasm_transfer_bytes} B) | Init: {lastLoadMetric.post_fetch_init_ms} ms
             </div>
           </div>
         )}

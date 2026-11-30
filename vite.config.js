@@ -3,7 +3,15 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import basicSsl from '@vitejs/plugin-basic-ssl';
 
+const buildId =
+  process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 7) ||
+  process.env.VITE_BUILD_ID ||
+  `local-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
+
 export default defineConfig({
+  define: {
+    __BUILD_ID__: JSON.stringify(buildId)
+  },
   plugins: [
     react(),
     basicSsl(),
@@ -21,8 +29,8 @@ export default defineConfig({
         skipWaiting: true,
         clientsClaim: true,
         maximumFileSizeToCacheInBytes: 50000000,
-        // Hapus tflite dari precache agar SW tidak gagal install di HP
-        globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+        // Precache app shell + .wasm (+ tflite_web_api*.js); .tflite tetap di runtimeCaching
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm}'],
         runtimeCaching: [
           {
             urlPattern: ({ url }) => url.pathname.endsWith('.tflite'),
@@ -39,10 +47,24 @@ export default defineConfig({
             }
           },
           {
+            urlPattern: ({ url }) => url.pathname.startsWith('/tflite-wasm/'),
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'strise-local-wasm',
+              expiration: {
+                maxEntries: 20,
+                maxAgeSeconds: 60 * 60 * 24 * 30
+              },
+              cacheableResponse: {
+                statuses: [0, 200]
+              }
+            }
+          },
+          {
             urlPattern: ({ url }) => url.origin === 'https://cdn.jsdelivr.net',
             handler: 'CacheFirst',
             options: {
-              cacheName: 'strise-tfjs-wasm',
+              cacheName: 'strise-tfjs-cdn',
               expiration: {
                 maxEntries: 20,
                 maxAgeSeconds: 60 * 60 * 24 * 30
